@@ -11,10 +11,6 @@ library(iml)
 library(tidyverse)
 library(ggparty)
 
-library(partykit)
-library(gridExtra)
-library(kableExtra)
-library(pander)
 seed = 1234
 
 mycolorscale = c("Int_1" = "#A8A8A8a6",
