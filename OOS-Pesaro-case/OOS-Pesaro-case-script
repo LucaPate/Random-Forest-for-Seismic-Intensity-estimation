@@ -1,0 +1,320 @@
+# The following R script contains the codes used to perform the out of sample 
+# predictions referring to the Pesaro-Urbino earthquake occurred the 24/08/2016.
+# For more information about the Pesaro-Urbino earthquake: https://terremoti.ingv.it/en/event/33301831
+
+# Version: 1
+# Date: 20/11/2025
+# Author: Luca Patelli
+
+##### Import of the packages and settings --------------------------------------
+library(randomForest)
+library(iml)
+library(sf)
+library(tidyverse)
+library(xtable)
+seed = 1234
+
+mycolorscale = c("Int_1" = "#A8A8A8a6",
+                 "Int_2" = "#5068AEa6",
+                 "Int_3" = "#0031BBa6",
+                 "Int_4" = "#009BE9a6",
+                 "Int_5" = "#01F901a6",
+                 "Int_6" = "#FDF401a6",
+                 "Int_7" = "#FEA900a6",
+                 "Int_8" = "#FF0000a6")
+
+# Set Working directory to the folder
+setwd("")
+##### --------------------------------------------------------------------------
+
+##### Import of the Sample data (Training) -------------------------------------------------------
+SampleData = read.csv("Multi-earthquake_data.txt")
+dim(SampleData)
+
+SampleData_small = SampleData[, c("intmed", "logst_IPODIST", "Mw_Gasp_trasf", "depth", "GeoMean_pga", "GeoMean_pgv", "GeoMean_pgd")]
+str(SampleData_small)
+
+SampleData_small$intmed = as.factor(paste0("Int_",round(SampleData_small$intmed,0)))
+table(SampleData_small$intmed)
+##### --------------------------------------------------------------------------
+
+##### Validation set (10 % of the sample data) ----------------------------------------------------
+set.seed(seed)
+index_val = sample(1:nrow(SampleData_small), 0.1*nrow(SampleData_small), replace=F)
+data_tr_val = SampleData_small[- index_val,]
+data_te_val = SampleData_small[index_val,]
+##### --------------------------------------------------------------------------
+
+##### Training of the Random Forest model --------------------------------------
+# Search for the optimal number of trees B for the Random forest
+vec_B = seq(5, 505, by=50)
+vec_accuracy = c()
+nlevels = length(unique(data_tr_val$intmed))
+
+for (i in 1:length(vec_B)){
+  print(paste("*** Round ",i ,"/",length(vec_B), " with ",vec_B[i] , "trees ***"))
+  set.seed(seed, sample.kind="Rejection")
+  
+  intensity_rf_cl = randomForest(formula = intmed ~ ., 
+                                 data = data_tr_val,
+                                 mtry = 2,
+                                 importance=TRUE,
+                                 keep.inbag = TRUE,
+                                 proximity=T,
+                                 ntree = vec_B[i],
+                                 classwt = rep(1/nlevels, nlevels)) 
+  # validation predictions
+  rfpred_te_cl = predict(object = intensity_rf_cl, newdata = data_te_val, type = "class") 
+  # validation accuracy
+  vec_accuracy[i] = mean(rfpred_te_cl == data_te_val$intmed)
+}
+
+(bestB_cl = vec_B[which.max(vec_accuracy)])
+# Number of optimal trees: 405
+
+# Random Forest estimate
+set.seed(seed)
+estimated_rf = randomForest(formula = intmed ~ .,
+                            data = SampleData_small,
+                            mtry = 2,
+                            importance=TRUE,
+                            keep.inbag = TRUE,
+                            proximity=T,
+                            ntree = bestB_cl,
+                            classwt = rep(1/nlevels, nlevels)
+)
+
+predicted_rf_tr = predict(estimated_rf, newdata = SampleData_small[,-1],type = "response")
+
+# Random Forest Variable Importance
+randomForest::varImpPlot(estimated_rf, scale = FALSE)
+##### --------------------------------------------------------------------------
+
+##### Training of the Surrogates Trees -----------------------------------------
+# Extraction of the regressors matrix
+set.seed(seed)
+X_tr = SampleData_small[-which(names(SampleData_small) == "intmed")]
+
+mod_tr = Predictor$new(estimated_rf, data = X_tr, type = "response")
+
+# Fit of the surrogate with depth 2
+dt_cl2 = TreeSurrogate$new(mod_tr, maxdepth = 2)
+
+# Fit of the surrogate with depth 3
+dt_cl3 = TreeSurrogate$new(mod_tr, maxdepth = 3)
+
+# Fit of the surrogate with depth 4
+dt_cl4 = TreeSurrogate$new(mod_tr, maxdepth = 4)
+##### --------------------------------------------------------------------------
+
+##### Out of Sample predictions - Pesaro Urbino --------------------------------------
+PesaroUrbino_all = read.csv("Stations_tot_PesaroUrbino.txt")
+
+PesaroUrbino_all$OOS_Pred_RF = predict(estimated_rf, newdata = PesaroUrbino_all, type = "response")
+
+PesaroUrbino_all$OOS_Pred_S2 = dt_cl2$predict(PesaroUrbino_all, type = "class")$.class
+
+PesaroUrbino_all$OOS_Pred_S3 = dt_cl3$predict(PesaroUrbino_all, type = "class")$.class
+
+PesaroUrbino_all$OOS_Pred_S4 = dt_cl4$predict(PesaroUrbino_all, type = "class")$.class
+
+# Mapping of the predictions
+reg = st_read("Reg01012023_g\\Reg01012023_g_WGS84.shp") #Italian less detailed shapefiles from https://www.istat.it/notizia/confini-delle-unita-amministrative-a-fini-statistici-al-1-gennaio-2018-2/
+
+ggplot() +
+  geom_sf(data = reg, fill = "white") +
+  coord_sf(xlim = c(9.55, 16.55), ylim = c(41.15, 46.65), crs = st_crs(4326) ) +
+  geom_point(data = PesaroUrbino_all, aes(x = st_longitude , y= st_latitude, col = OOS_Pred_RF)) +
+  scale_color_manual(values = mycolorscale, name = "Class") +
+  geom_point(data = PesaroUrbino_all, aes(x = ev_longitude , y= ev_latitude), shape = 8, colour = "black") +
+  ylab("Latitude") + xlab("Longitude") + ggtitle("RF for Pesaro Urbino") +
+  theme_minimal() + theme(text = element_text(size = 15))
+
+ggplot() +
+  geom_sf(data = reg, fill = "white") +
+  coord_sf(xlim = c(9.55, 16.55), ylim = c(41.15, 46.65), crs = st_crs(4326) ) +
+  geom_point(data = PesaroUrbino_all, aes(x = st_longitude , y= st_latitude, col = OOS_Pred_S2)) +
+  scale_color_manual(values = mycolorscale, name = "Class") +
+  geom_point(data = PesaroUrbino_all, aes(x = ev_longitude , y= ev_latitude), shape = 8, colour = "black") +
+  ylab("Latitude") + xlab("Longitude") + ggtitle("S2 for Pesaro Urbino") +
+  theme_minimal() + theme(text = element_text(size = 15))
+
+ggplot() +
+  geom_sf(data = reg, fill = "white") +
+  coord_sf(xlim = c(9.55, 16.55), ylim = c(41.15, 46.65), crs = st_crs(4326) ) +
+  geom_point(data = PesaroUrbino_all, aes(x = st_longitude , y= st_latitude, col = OOS_Pred_S3)) +
+  scale_color_manual(values = mycolorscale, name = "Class") +
+  geom_point(data = PesaroUrbino_all, aes(x = ev_longitude , y= ev_latitude), shape = 8, colour = "black") +
+  ylab("Latitude") + xlab("Longitude") + ggtitle("S3 for Pesaro Urbino") +
+  theme_minimal() + theme(text = element_text(size = 15))
+
+ggplot() +
+  geom_sf(data = reg, fill = "white") +
+  coord_sf(xlim = c(9.55, 16.55), ylim = c(41.15, 46.65), crs = st_crs(4326) ) +
+  geom_point(data = PesaroUrbino_all, aes(x = st_longitude , y= st_latitude, col = OOS_Pred_S4)) +
+  scale_color_manual(values = mycolorscale, name = "Class") +
+  geom_point(data = PesaroUrbino_all, aes(x = ev_longitude , y= ev_latitude), shape = 8, colour = "black") +
+  ylab("Latitude") + xlab("Longitude") + ggtitle("S4 for Pesaro Urbino") +
+  theme_minimal() + theme(text = element_text(size = 15))
+
+
+PesaroUrbino_all_n = PesaroUrbino_all %>% 
+  mutate(OOS_Pred_RF = as.numeric(gsub("[^0-9.-]", "",OOS_Pred_RF)), 
+         OOS_Pred_S2 = as.numeric(gsub("[^0-9.-]", "",OOS_Pred_S2)), 
+         OOS_Pred_S3 = as.numeric(gsub("[^0-9.-]", "",OOS_Pred_S3)), 
+         OOS_Pred_S4 = as.numeric(gsub("[^0-9.-]", "",OOS_Pred_S4)))
+##### --------------------------------------------------------------------------
+
+##### Evaluation of the OOS predictions ----------------------------------------
+PesaroUrbino_int = read.csv("Stations_Int_PesaroUrbino.txt")
+
+PesaroUrbino_int$OOS_Pred_RF = predict(estimated_rf, newdata = PesaroUrbino_int, type = "response")
+
+PesaroUrbino_int$OOS_Pred_S2 = dt_cl2$predict(PesaroUrbino_int, type = "class")$.class
+
+PesaroUrbino_int$OOS_Pred_S3 = dt_cl3$predict(PesaroUrbino_int, type = "class")$.class
+
+PesaroUrbino_int$OOS_Pred_S4 = dt_cl4$predict(PesaroUrbino_int, type = "class")$.class
+
+ggplot() +
+  geom_sf(data = reg, fill = "white") +
+  coord_sf(xlim = c(9.55, 16.55), ylim = c(41.15, 46.65), crs = st_crs(4326) ) +
+  geom_point(data = PesaroUrbino_int, aes(x = st_longitude , y= st_latitude, col = OOS_Pred_RF)) +
+  scale_color_manual(values = mycolorscale, name = "Class") +
+  geom_point(data = PesaroUrbino_int, aes(x = ev_longitude , y= ev_latitude), shape = 8, colour = "black") +
+  ylab("Latitude") + xlab("Longitude") + ggtitle("RF for Pesaro Urbino") +
+  theme_minimal() + theme(text = element_text(size = 15))
+
+ggplot() +
+  geom_sf(data = reg, fill = "white") +
+  coord_sf(xlim = c(9.55, 16.55), ylim = c(41.15, 46.65), crs = st_crs(4326) ) +
+  geom_point(data = PesaroUrbino_int, aes(x = st_longitude , y= st_latitude, col = OOS_Pred_S2)) +
+  scale_color_manual(values = mycolorscale, name = "Class") +
+  geom_point(data = PesaroUrbino_int, aes(x = ev_longitude , y= ev_latitude), shape = 8, colour = "black") +
+  ylab("Latitude") + xlab("Longitude") + ggtitle("S2 for Pesaro Urbino") +
+  theme_minimal() + theme(text = element_text(size = 15))
+
+ggplot() +
+  geom_sf(data = reg, fill = "white") +
+  coord_sf(xlim = c(9.55, 16.55), ylim = c(41.15, 46.65), crs = st_crs(4326) ) +
+  geom_point(data = PesaroUrbino_int, aes(x = st_longitude , y= st_latitude, col = OOS_Pred_S3)) +
+  scale_color_manual(values = mycolorscale, name = "Class") +
+  geom_point(data = PesaroUrbino_int, aes(x = ev_longitude , y= ev_latitude), shape = 8, colour = "black") +
+  ylab("Latitude") + xlab("Longitude") + ggtitle("S3 for Pesaro Urbino") +
+  theme_minimal() + theme(text = element_text(size = 15))
+
+ggplot() +
+  geom_sf(data = reg, fill = "white") +
+  coord_sf(xlim = c(9.55, 16.55), ylim = c(41.15, 46.65), crs = st_crs(4326) ) +
+  geom_point(data = PesaroUrbino_int, aes(x = st_longitude , y= st_latitude, col = OOS_Pred_S4)) +
+  scale_color_manual(values = mycolorscale, name = "Class") +
+  geom_point(data = PesaroUrbino_int, aes(x = ev_longitude , y= ev_latitude), shape = 8, colour = "black") +
+  ylab("Latitude") + xlab("Longitude") + ggtitle("S4 for Pesaro Urbino") +
+  theme_minimal() + theme(text = element_text(size = 15))
+
+# binary class problem indexes
+PesaroUrbino_int$intmed = round(PesaroUrbino_int$intmed,0)
+
+N = nrow(PesaroUrbino_int)
+methods = c("OOS_Pred_RF", "OOS_Pred_S2", "OOS_Pred_S3", "OOS_Pred_S4")
+output_matrix = matrix(nrow = length(methods), ncol = 11)
+
+for (k in 1:length(methods) ) {
+  TN = 0
+  FN = 0
+  TP = 0
+  FP = 0
+  
+  for (i in 1:nrow(PesaroUrbino_int)) {
+    if(as.numeric(gsub("[^0-9.-]", "", PesaroUrbino_int[i,k+13])) < 5){
+      if(PesaroUrbino_int$intmed[i] <5){TN = TN+1}
+      else{FN = FN+1}
+    }
+    else{
+      if(PesaroUrbino_int$intmed[i] <5){FP = FP+1}
+      else{TP = TP +1}
+    }
+  }
+  
+  N = TP+TN+FP+FN
+  
+  Accuracy = (TP+TN)/(TP+TN+FP+FN)
+  
+  Sensitivity = (TP)/(TP+FN)
+  
+  Precision = (TP)/(TP+FP)
+  
+  Specificity = (TN)/(TN+FP)
+  
+  F1 = 2*((Sensitivity*Precision)/(Sensitivity+Precision))
+  
+  output_matrix[k,] = c(methods[k], N, round(TN,3),round(FN,3),round(TP,3),round(FP,3),
+                        round(Accuracy,3),round(Sensitivity,3),round(Precision,3),
+                        round(Specificity,3),round(F1,3))
+}
+colnames(output_matrix) = c("Method", "N","TN", "FN", "TP", "FP", "Accuracy", "Sensitivity", "Precision", "Specificity", "F1")
+print(output_matrix)
+print(xtable(output_matrix, type = "", digits = c(0,0,0,0,0,0,0,3,3,3,3,3)), include.rownames = FALSE) # For latex
+
+# Bar plots of the differences from the observed intensity (Differences = Prediction - Observed)
+# ML OOS predictions
+PesaroUrbino_int_n = PesaroUrbino_int %>% 
+  mutate(OOS_Pred_RF = as.numeric(gsub("[^0-9.-]", "",OOS_Pred_RF)), 
+         OOS_Pred_S2 = as.numeric(gsub("[^0-9.-]", "",OOS_Pred_S2)), 
+         OOS_Pred_S3 = as.numeric(gsub("[^0-9.-]", "",OOS_Pred_S3)), 
+         OOS_Pred_S4 = as.numeric(gsub("[^0-9.-]", "",OOS_Pred_S4)))
+
+#IPEs and GMICEs predictions
+IPE_GMICE <- read.csv("Prediction_ipe_gmice_PesaroUrbino.txt", sep=",")
+IPE_GMICE = IPE_GMICE %>% select(-intmed)
+IPE_GMICE[2:12] = round(IPE_GMICE[2:12],0)
+
+Total_OOS_Predictions = merge(PesaroUrbino_int_n,IPE_GMICE, by = "id")
+
+Total_OOS_Predictions_differences = Total_OOS_Predictions[,c("id","intmed","OOS_Pred_RF","OOS_Pred_S3", "yipepaola",
+                                                             "yipepasol", "yipegomez","gmifaenza",
+                                                             "gmigomez","gmioliv","gmiolia","gmifacc")]
+
+for (k in 1:(ncol(Total_OOS_Predictions_differences)-2)) {
+  Total_OOS_Predictions_differences[,k+2] = Total_OOS_Predictions_differences[,k+2] - Total_OOS_Predictions_differences$intmed
+}
+
+apply(Total_OOS_Predictions_differences,2,table)
+
+Total_OOS_Predictions_differences_discrete = Total_OOS_Predictions_differences %>%
+  mutate(across(where(is.numeric), as.factor))
+
+Total_OOS_Predictions_differences_discrete_long = Total_OOS_Predictions_differences_discrete %>% 
+  select(!intmed) %>%
+  pivot_longer(cols = OOS_Pred_RF:gmifacc, names_to = "Method", values_to = "Distance") %>%
+  mutate(Family = Method)
+
+for (i in 1:nrow(Total_OOS_Predictions_differences_discrete_long)) {
+  if(startsWith(Total_OOS_Predictions_differences_discrete_long$Family[i], "gmi")){
+    Total_OOS_Predictions_differences_discrete_long$Family[i] = "yellow"
+  }
+  if (startsWith(Total_OOS_Predictions_differences_discrete_long$Family[i], "yipe")) {
+    Total_OOS_Predictions_differences_discrete_long$Family[i] = "lightblue"
+  }
+  if(startsWith(Total_OOS_Predictions_differences_discrete_long$Family[i], "OOS_")){
+    Total_OOS_Predictions_differences_discrete_long$Family[i] = "green"
+  }
+}
+
+methods_names = list("OOS_Pred_RF" = "RF", "OOS_Pred_S3" = "S3", 
+                     "gmifacc" = "Faccioli", "gmifaenza" = "Faenza", "gmigomez" = "Gomez", "gmiolia" = "Oliveti A",
+                     "gmioliv" = "Oliveti V", "yipegomez" = "Gomez", "yipepasol" = "Pasolini", "yipepaola" = "Sbarra")
+
+methods_labeller <- function(variable,value){
+  return(methods_names[value])
+}
+
+ggplot(Total_OOS_Predictions_differences_discrete_long) +
+  geom_bar(aes(x = Distance, fill = Family)) + scale_y_continuous(limits = c(0, 80), breaks = seq(0,80,15)) +
+  scale_x_discrete(limits = c("-3", "-2", "-1", "0", "1", "2", "3"), name = "Difference") +
+  scale_fill_manual(values = c("yellow"="#FF000090","green"="#00FF0090", "lightblue"="#0000FF90"), name = "Class", 
+                    breaks = c("yellow", "green", "lightblue"), labels = c("GMICE", "Machine Learning", "IPE")) +
+  ylab("Count") + 
+  facet_wrap("Method", labeller=methods_labeller) +
+  theme_minimal() + theme(text = element_text(size = 20), legend.position = c(0.8, 0.15))
+###### -------------------------------------------------------------------------
