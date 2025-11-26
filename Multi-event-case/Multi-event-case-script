@@ -1,0 +1,440 @@
+# The following R script contains the codes used to obtain the Multi-earthquake 
+# results referring to the seismic events occurred between 2008 and 2020.
+
+# Version: 1
+# Date: 20/11/2025
+# Author: Luca Patelli
+
+##### Import of the packages and settings --------------------------------------
+library(randomForest)
+library(iml)
+library(tidyverse)
+library(ggparty)
+
+library(partykit)
+library(gridExtra)
+library(kableExtra)
+library(pander)
+seed = 1234
+
+mycolorscale = c("Int_1" = "#A8A8A8a6",
+                 "Int_2" = "#5068AEa6",
+                 "Int_3" = "#0031BBa6",
+                 "Int_4" = "#009BE9a6",
+                 "Int_5" = "#01F901a6",
+                 "Int_6" = "#FDF401a6",
+                 "Int_7" = "#FEA900a6",
+                 "Int_8" = "#FF0000a6")
+
+# Set Working directory to the folder
+setwd("")
+##### --------------------------------------------------------------------------
+
+##### Import of the Sample data ------------------------------------------------
+data = read.csv("Multi-earthquake_data.txt")
+
+data_small = data[, c("intmed", "logst_IPODIST", "Mw_Gasp_trasf", "depth", "GeoMean_pga", "GeoMean_pgv", "GeoMean_pgd")]
+colnames(data_small) = c("intmed", "logst_IPODIST", "Mw_trasf", "depth", "GeoMean_pga", "GeoMean_pgv", "GeoMean_pgd")
+str(data_small)
+
+data_small$intmed = as.factor(paste0("Int_",round(data_small$intmed,0)))
+table(data_small$intmed)
+
+ggplot(data_small) +
+  geom_bar(aes(intmed, fill = intmed)) +
+  scale_fill_manual(values =  mycolorscale, name = "Int", labels=c("1","2","3","4","5","6","7","8")) +
+  scale_x_discrete(name ="Intensity", 
+                   labels=c("1","2","3","4","5","6","7","8")) +
+  labs(y = "Absolute frequency") +
+  geom_text(aes(intmed, label = after_stat(count)), stat = "count", vjust = -0.2, size = 5) +
+  theme_minimal() + theme(text = element_text(size = 20))
+##### --------------------------------------------------------------------------
+
+
+##### Split of the data (70/30 for training and test) --------------------------
+set.seed(seed)
+data_test_size = floor(nrow(data_small)*0.3)
+test_indexes = sample(1:nrow(data_small), size = data_test_size)
+
+training = data_small[-test_indexes,]
+test = data_small[test_indexes,]
+response_training = training[,1]
+response_test = test[,1]
+##### --------------------------------------------------------------------------
+
+
+##### Use 10% of the training observations for validation ----------------------
+set.seed(seed)
+index_val = sample(1:nrow(training), 0.1*nrow(training), replace=F)
+data_tr_val = training[- index_val,]
+data_te_val = training[index_val,]
+##### --------------------------------------------------------------------------
+
+
+##### Cross validation for obtaining the optimal number of trees B -------------
+vec_B = seq(5, 505, by=50)
+vec_accuracy = c()
+nlevels = length(unique(data_tr_val$intmed))
+for (i in 1:length(vec_B)){
+  print(paste("*** Round ",i ,"/",length(vec_B), " with ",vec_B[i] , "trees ***"))
+  set.seed(seed, sample.kind="Rejection")
+  
+  intensity_rf_cl = randomForest(formula = intmed ~ ., 
+                                 data = data_tr_val,
+                                 mtry = 2,
+                                 importance=TRUE,
+                                 keep.inbag = TRUE,
+                                 proximity=T,
+                                 ntree = vec_B[i],
+                                 classwt = rep(1/nlevels, nlevels)) 
+  # previsioni
+  rfpred_te_cl = predict(object = intensity_rf_cl, newdata = data_te_val, type = "class") 
+  # accuracy
+  vec_accuracy[i] = mean(rfpred_te_cl == data_te_val$intmed)
+}
+
+(bestB_cl = vec_B[which.max(vec_accuracy)])
+##### --------------------------------------------------------------------------
+
+
+##### Random Forest estimates and predictions ----------------------------------
+set.seed(seed)
+estimated_rf = randomForest(formula = intmed ~ .,
+                            data = training,
+                            mtry = 2,
+                            importance=TRUE,
+                            keep.inbag = TRUE,
+                            proximity=T,
+                            ntree = vec_B[which.max(vec_accuracy)],
+                            classwt = rep(1/nlevels, nlevels)
+)
+
+predicted_rf_tr = predict(estimated_rf, newdata = training[,-1],type = "response")
+predicted_rf_te = predict(estimated_rf, newdata = test[,-1], type = "response")
+##### --------------------------------------------------------------------------
+
+
+##### Random Forest Variable Importance ----------------------------------------
+randomForest::varImpPlot(estimated_rf, scale = FALSE)
+
+relImpData_Accuracy = as.data.frame(estimated_rf$importance[,9]/max(estimated_rf$importance[,9])*100)
+relImpData_Accuracy$Pred = rownames(relImpData_Accuracy)
+colnames(relImpData_Accuracy) = c("RelImpAccuracy","Predictor")
+ggplot(relImpData_Accuracy) +
+  aes(x = reorder(Predictor, -RelImpAccuracy), y = RelImpAccuracy) +
+  geom_col(fill = "#112446") +
+  labs(x = "Predictor", y = "Relative Importance (Accuracy)") +
+  coord_flip() +
+  theme_minimal() + theme(text = element_text(size = 20))
+##### --------------------------------------------------------------------------
+
+
+##### Surrogate trees required objects -----------------------------------------
+set.seed(seed)
+X_tr = training[-which(names(training) == "intmed")]
+#X_te = test[-which(names(test) == "intmed")]
+
+mod_tr = Predictor$new(estimated_rf, data = X_tr, type = "response")
+#mod_te = Predictor$new(estimated_rf, data = X_te, type = "response")
+
+# Extra function for surrogates' figures
+col_max <- function(row) {
+  which.max(row)
+}
+##### --------------------------------------------------------------------------
+
+
+##### Surrogate of depth 2 (S2) ------------------------------------------------
+dt_cl2 = TreeSurrogate$new(mod_tr, maxdepth = 2)
+
+dt_cl2_predict_tr = dt_cl2$predict(training)
+
+# Take the mode for tr
+col_cl2_idx_tr <- apply(dt_cl2_predict_tr, 1, col_max)
+dt_cl2_predict_tr_mode = colnames(dt_cl2_predict_tr)[col_cl2_idx_tr]
+
+ggparty(dt_cl2$tree) +
+  geom_edge() +
+  geom_edge_label(size = 3) +
+  geom_node_splitvar(size = 4) +
+  geom_label(
+    label="R1", x=0.125, y=0.5,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R2", x=0.375, y=0.5,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R3", x=0.625, y=0.5,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R4", x=0.875, y=0.5,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black")
+
+plotData <- dt_cl2$results
+plotData$.class <- apply(plotData[, 9:16], 1, col_max)
+plotData$.class <- levels(training$intmed)[plotData$.class]
+
+n_path = plotData %>%
+  group_by(.path) %>% 
+  count()
+
+n_path_class = plotData %>%
+  group_by(.path, .class) %>% 
+  count()
+
+for (k in 1:nrow(plotData)) {
+  plotData$rel_count[k] = as.numeric(1 / n_path[n_path$.path == plotData$.path[k], "n"])
+}
+
+temp2 = unique(plotData$.path)
+dim2 = c(1,2,3,4)
+graphLabels2 <- data.frame(`.path` = temp2,
+                           Region = paste0("R", dim2))
+
+regions2 = c(
+  "GeoMean_pga <= 1.7804407 &\n GeoMean_pga <= -0.003006" = "R1",
+  "GeoMean_pga <= 1.7804407 &\n GeoMean_pga > -0.003006" = "R2",
+  "GeoMean_pga > 1.7804407 &\n GeoMean_pgd <= -0.2773592" = "R3",
+  "GeoMean_pga > 1.7804407 &\n GeoMean_pgd > -0.2773592" = "R4"
+)
+
+ggplot(plotData) +
+  geom_col(aes(x=.class, y=as.numeric(rel_count), fill = .class)) +
+  scale_fill_manual(values = mycolorscale, name = "Int", labels = c("1","2","3","4","5","6","7","8")) +
+  facet_wrap(".path", labeller = labeller(".path" = regions2)) +
+  scale_x_discrete(name ="Predicted Intensity Class", 
+                   labels=c("1","2","3","4","5","6","7","8")) +
+  scale_y_continuous(name = "Relative frequency (per terminal node)") +
+  theme_minimal() + theme(text = element_text(size = 20))
+##### --------------------------------------------------------------------------
+
+
+##### Surrogate of depth 3 (S3) ------------------------------------------------
+dt_cl3 = TreeSurrogate$new(mod_tr, maxdepth = 3)
+
+ggparty(dt_cl3$tree) +
+  geom_edge() +
+  geom_edge_label(size = 3) +
+  geom_node_splitvar(size = 4) +
+  geom_label(
+    label="R1", x=0.07, y=0.4,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R2", x=0.215, y=0.4,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R3", x=0.36, y=0.4,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R4", x=0.5, y=0.4,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R5", x=0.64, y=0.4,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R6", x=0.785, y=0.4,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R7", x=0.93, y=0.4,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black")
+
+plotData3 <- dt_cl3$results
+plotData3$.class <- apply(plotData3[, 9:16], 1, col_max)
+plotData3$.class <- levels(training$intmed)[plotData3$.class]
+
+n_path3 = plotData3 %>%
+  group_by(.path) %>% 
+  count()
+
+n_path_class3 = plotData3 %>%
+  group_by(.path, .class) %>% 
+  count()
+
+for (k in 1:nrow(plotData3)) {
+  plotData3$rel_count[k] = as.numeric(1 / n_path3[n_path3$.path == plotData3$.path[k], "n"])
+}
+
+temp3 = unique(plotData3$.path)
+dim3 = c(2,1,4,3,5,6,7)
+graphLabels3 <- data.frame(`.path` = temp3,
+                           Region = paste0("R", dim3))
+
+regions3 = c(
+  "GeoMean_pga <= 1.7804407 &\n GeoMean_pga <= -0.003006 &\n GeoMean_pga > -0.3012805" = "R2",
+  "GeoMean_pga <= 1.7804407 &\n GeoMean_pga <= -0.003006 &\n GeoMean_pga <= -0.3012805"= "R1",
+  "GeoMean_pga <= 1.7804407 &\n GeoMean_pga > -0.003006 &\n GeoMean_pga > 0.6017171"   = "R4",
+  "GeoMean_pga <= 1.7804407 &\n GeoMean_pga > -0.003006 &\n GeoMean_pga <= 0.6017171"  = "R3",
+  "GeoMean_pga > 1.7804407 &\n GeoMean_pgd <= -0.2773592"                              = "R5",
+  "GeoMean_pga > 1.7804407 &\n GeoMean_pgd > -0.2773592 &\n GeoMean_pgv <= 1.297966"   = "R6",
+  "GeoMean_pga > 1.7804407 &\n GeoMean_pgd > -0.2773592 &\n GeoMean_pgv > 1.297966"    = "R7"
+)
+
+ggplot(plotData3) +
+  geom_col(aes(x=.class, y=as.numeric(rel_count), fill = .class)) +
+  scale_fill_manual(values = mycolorscale, name = "Int", labels = c("1","2","3","4","5","6","7","8")) +
+  facet_wrap(".path", labeller = labeller(".path" = regions3)) +
+  scale_x_discrete(name ="Predicted Intensity Class", 
+                   labels=c("1","2","3","4","5","6","7","8")) +
+  scale_y_continuous(name = "Relative frequency (per terminal node)") +
+  theme_minimal() + theme(text = element_text(size = 20))
+##### --------------------------------------------------------------------------
+
+
+##### Surrogate of depth 4 (S4) ------------------------------------------------
+dt_cl4 = TreeSurrogate$new(mod_tr, maxdepth = 4)
+
+ggparty(dt_cl4$tree) +
+  geom_edge() +
+  geom_edge_label(size = 3) +
+  geom_node_splitvar(size = 4) +
+  geom_label(
+    label="R1", x=0.04, y=0.33,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R2", x=0.14, y=0.33,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R3", x=0.22, y=0.33,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R4", x=0.32, y=0.33,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R5", x=0.41, y=0.33,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R6", x=0.5, y=0.33,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R7", x=0.59, y=0.33,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R8", x=0.68, y=0.33,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R9", x=0.77, y=0.33,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R10", x=0.87, y=0.33,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black") +
+  geom_label(
+    label="R11", x=0.96, y=0.33,
+    label.padding = unit(0.55, "lines"), # Rectangle size around label
+    label.size = 0.35, color = "black")
+
+plotData4 <- dt_cl4$results
+plotData4$.class <- apply(plotData4[, 9:16], 1, col_max)
+plotData4$.class <- levels(training$intmed)[plotData4$.class]
+
+n_path4 = plotData4 %>%
+  group_by(.path) %>% 
+  count()
+
+n_path_class4 = plotData4 %>%
+  group_by(.path, .class) %>% 
+  count()
+
+for (k in 1:nrow(plotData4)) {
+  plotData4$rel_count[k] = as.numeric(1 / n_path4[n_path4$.path == plotData4$.path[k], "n"])
+}
+
+temp4 = unique(plotData4$.path)
+dim4 = c(3,1,2,6,5,4,8,7,10,11,9)
+graphLabels4 <- data.frame(`.path` = temp4,
+                           Region = paste0("R", dim4))
+
+regions4 = c(
+  "GeoMean_pga <= 1.7804407 &\n GeoMean_pga <= -0.003006 &\n GeoMean_pga > -0.3012805" = "R3",
+  "GeoMean_pga <= 1.7804407 &\n GeoMean_pga <= -0.003006 &\n GeoMean_pga <= -0.3012805 &\n GeoMean_pga <= -0.4677507" = "R1",
+  "GeoMean_pga <= 1.7804407 &\n GeoMean_pga <= -0.003006 &\n GeoMean_pga <= -0.3012805 &\n GeoMean_pga > -0.4677507" = "R2",
+  "GeoMean_pga <= 1.7804407 &\n GeoMean_pga > -0.003006 &\n GeoMean_pga > 0.6017171 &\n GeoMean_pgv <= 0.2098068" = "R6",
+  "GeoMean_pga <= 1.7804407 &\n GeoMean_pga > -0.003006 &\n GeoMean_pga <= 0.6017171 &\n GeoMean_pga > 0.2925812" = "R5",
+  "GeoMean_pga <= 1.7804407 &\n GeoMean_pga > -0.003006 &\n GeoMean_pga <= 0.6017171 &\n GeoMean_pga <= 0.2925812" ="R4",
+  "GeoMean_pga > 1.7804407 &\n GeoMean_pgd <= -0.2773592" = "R8",
+  "GeoMean_pga <= 1.7804407 &\n GeoMean_pga > -0.003006 &\n GeoMean_pga > 0.6017171 &\n GeoMean_pgv > 0.2098068" = "R7",
+  "GeoMean_pga > 1.7804407 &\n GeoMean_pgd > -0.2773592 &\n GeoMean_pgv <= 1.297966 &\n Mw_trasf > 5.9" = "R 10",
+  "GeoMean_pga > 1.7804407 &\n GeoMean_pgd > -0.2773592 &\n GeoMean_pgv > 1.297966" = "R 11",
+  "GeoMean_pga > 1.7804407 &\n GeoMean_pgd > -0.2773592 &\n GeoMean_pgv <= 1.297966 &\n Mw_trasf <= 5.9" = "R9"
+)
+
+ggplot(plotData4) +
+  geom_col(aes(x=.class, y=as.numeric(rel_count), fill = .class)) +
+  scale_fill_manual(values = mycolorscale, name = "Int", labels = c("1","2","3","4","5","6","7","8")) +
+  facet_wrap(".path", labeller = labeller(".path" = regions4)) +
+  scale_x_discrete(name ="Predicted Intensity Class", 
+                   labels=c("1","2","3","4","5","6","7","8")) +
+  scale_y_continuous(name = "Relative frequency (per terminal node)") +
+  theme_minimal() + theme(text = element_text(size = 20))
+##### --------------------------------------------------------------------------
+
+##### Uncertainty --------------------------------------------------------------
+TreeData = plotData #To be changed based on the surrogate for which i want the uncertainty: plotData, plotData3, plotData4
+
+paths = sort(unique(TreeData$.path))
+output_uncertainty = as.data.frame(matrix(NA, nrow = length(paths), ncol = 4))
+colnames(output_uncertainty) = c("Path", "Error", "Gini", "Deviance")
+for (p in 1:length(paths)) {
+  temp_path = paths[p]
+  temp_class = TreeData %>% filter(.path == temp_path) %>% select(.class)
+  
+  temp_freq = table(temp_class)/nrow(temp_class)
+  
+  max_class_temp = which.max(temp_freq)
+  G = 0
+  D = 0
+  for (c in 1:nrow(temp_freq)){
+    if(c == max_class_temp){
+      E = 1-temp_freq[c]
+      G = G + (temp_freq[c]*(1-temp_freq[c]))
+      D = D + (temp_freq[c]*(log(temp_freq[c])))
+    }else{
+      G = G + (temp_freq[c]*(1-temp_freq[c]))
+      D = D + (temp_freq[c]*(log(temp_freq[c])))
+    }
+  } 
+  D = -D
+  
+  output_uncertainty[p,1] = as.character(temp_path)
+  output_uncertainty[p,2] = round(as.numeric(E),3)
+  output_uncertainty[p,3] = round(as.numeric(G),3)
+  output_uncertainty[p,4] = round(as.numeric(D),3) 
+}
+
+output_uncertainty
+##### --------------------------------------------------------------------------
+
+##### Test predictions ---------------------------------------------------------
+test$Y_rf = predict(estimated_rf, newdata = test, type = "response")
+test$Y_s2 = dt_cl2$predict(test, type = "class")$.class
+test$Y_s3 = dt_cl3$predict(test, type = "class")$.class
+test$Y_s4 = dt_cl4$predict(test, type = "class")$.class
+
+# For numeric predictions (without the Int_)
+# test = test %>% 
+#   mutate(intmed = as.numeric(gsub("[^0-9.-]", "",intmed)),
+#          Y_rf = as.numeric(gsub("[^0-9.-]", "",Y_rf)), 
+#          Y_s2 = as.numeric(gsub("[^0-9.-]", "",Y_s2)), 
+#          Y_s3 = as.numeric(gsub("[^0-9.-]", "",Y_s3)), 
+#          Y_s4 = as.numeric(gsub("[^0-9.-]", "",Y_s4)))
+##### --------------------------------------------------------------------------
